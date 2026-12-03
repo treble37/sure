@@ -1,0 +1,156 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "fileutils"
+require "securerandom"
+require "shellwords"
+require "socket"
+
+# Standalone: preparing a Docker installation must not load Rails or its database.
+class SelfHostSetup
+  ROOT = File.expand_path("..", __dir__)
+  PORT_MAPPING = '- ${PORT:-3000}:3000'
+
+  def initialize(input: $stdin, output: $stdout)
+    @input = input
+    @output = output
+  end
+
+  def prepare(directory, port:, tag:, backups:)
+    raise ArgumentError, "Port must be between 1024 and 65535" unless port.is_a?(Integer) && (1024..65535).cover?(port)
+    raise ArgumentError, "Invalid Docker image tag" unless /\A[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}\z/.match?(tag)
+
+    directory = File.expand_path(directory)
+    if File.symlink?(directory) || (File.exist?(directory) && (!File.directory?(directory) || !Dir.empty?(directory)))
+      raise ArgumentError, "Choose a new or empty directory; existing installations and secrets are never overwritten"
+    end
+
+    compose = File.read(File.join(ROOT, "compose.example.yml"))
+    raise "Compose template changed: review the localhost port mapping" unless compose.scan(PORT_MAPPING).length == 1
+
+    compose = compose.sub(PORT_MAPPING, '- "127.0.0.1:${PORT:-3000}:3000"')
+    settings = {
+      "SECRET_KEY_BASE" => SecureRandom.hex(64),
+      "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY" => SecureRandom.hex(32),
+      "ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY" => SecureRandom.hex(32),
+      "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT" => SecureRandom.hex(32),
+      "POSTGRES_PASSWORD" => SecureRandom.hex(32),
+      "COMPOSE_PROJECT_NAME" => "sure_#{SecureRandom.hex(6)}",
+      "SURE_IMAGE_TAG" => tag,
+      "PORT" => port.to_s
+    }
+    settings["COMPOSE_PROFILES"] = "backup" if backups
+    env = File.readlines(File.join(ROOT, ".env.example")).reject do |line|
+      settings.key?(line.split("=", 2).first.strip)
+    end.join
+    env += "\n# Generated for this installation. Keep these secrets with its backups.\n"
+    env += settings.map { |key, value| "#{key}=#{value}\n" }.join
+
+    FileUtils.mkdir_p(directory, mode: 0o700)
+    File.chmod(0o700, directory)
+    FileUtils.mkdir_p(File.join(directory, "bin"), mode: 0o700)
+    write_private(File.join(directory, ".env"), env)
+    write_private(File.join(directory, "compose.yml"), compose)
+    write_private(File.join(directory, "bin/db-version-check.sh"), File.read(File.join(ROOT, "bin/db-version-check.sh")))
+    directory
+  end
+
+  def run
+    @output.puts "Sure self-hosting setup (new installations only)"
+    @output.puts "Requires Ruby, Docker Engine and Docker Compose v2. Docker is not installed by this script."
+    directory = File.expand_path(ask("Installation directory", File.expand_path("~/docker-apps/sure")))
+    port = Integer(ask("Local port", "3000"), 10)
+    tag = ask("Image tag (stable, latest, or a release tag)", "stable")
+    backups = yes?("Enable daily backups at 02:00 UTC, keeping 7 days?", default: true)
+    check_port(port)
+    @output.puts "\nDirectory: #{directory}\nURL: http://localhost:#{port}\nImage tag: #{tag}"
+    @output.puts "Daily backups: #{backups ? 'enabled' : 'disabled'}"
+    @output.puts "Database and uploads live in Docker named volumes, not inside this directory."
+    @output.puts "Configuration and local backups live in this directory. Secrets will be generated privately."
+    return unless yes?("Create this new installation?", default: true)
+
+    prepare(directory, port: port, tag: tag, backups: backups)
+    @output.puts "\nConfiguration created. Keep .env safe; do not regenerate its keys after adding data."
+    @output.puts "Optional provider API keys can be configured in Sure after onboarding."
+    command = "cd #{Shellwords.escape(directory)} && docker compose"
+    @output.puts "Start manually: #{command} up -d"
+    @output.puts "Take a backup: #{command} run --rm backup create"
+    return unless yes?("Pull images and start now? This prepares the database and starts background jobs.", default: false)
+
+    unless system("docker", "compose", "version", out: File::NULL, err: File::NULL) &&
+        system("docker", "info", out: File::NULL, err: File::NULL)
+      raise "Docker with Compose v2 must be running and accessible. See https://docs.docker.com/engine/install/ubuntu/"
+    end
+
+    compose(directory, "config", "--quiet")
+    compose(directory, "pull")
+    compose(directory, "up", "-d")
+    compose(directory, "ps")
+    @output.puts "\nOpen http://localhost:#{port} once web is healthy and create your account."
+    @output.puts "If startup fails: #{command} logs --tail=100 web worker db"
+    @output.puts "For Mac access, configure a private connection such as Tailscale separately."
+  end
+
+  private
+    def write_private(path, content)
+      File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.write(content) }
+    end
+
+    def ask(label, default)
+      @output.print "#{label} [#{default}]: "
+      @output.flush
+      answer = @input.gets
+      raise EOFError, "Input ended; setup stopped" unless answer
+
+      answer.strip.empty? ? default : answer.strip
+    end
+
+    def yes?(label, default:)
+      loop do
+        answer = ask("#{label} (y/n)", default ? "y" : "n").downcase
+        return true if %w[y yes].include?(answer)
+        return false if %w[n no].include?(answer)
+
+        @output.puts "Enter y or n."
+      end
+    end
+
+    def check_port(port)
+      raise ArgumentError, "Port must be between 1024 and 65535" unless (1024..65535).cover?(port)
+
+      TCPServer.open("127.0.0.1", port, &:close)
+    rescue Errno::EADDRINUSE, Errno::EACCES
+      raise ArgumentError, "Port #{port} is unavailable; rerun and choose another port"
+    end
+
+    def compose(directory, *arguments)
+      # Exported shell variables otherwise override .env, including encryption keys.
+      environment = File.readlines(File.join(directory, ".env")).filter_map do |line|
+        match = line.match(/\A([A-Z][A-Z0-9_]*)\s*=/)
+        [match[1], nil] if match
+      end.to_h
+      environment["COMPOSE_FILE"] = nil
+      environment["COMPOSE_PROFILES"] = nil
+      system(environment, "docker", "compose", "--project-directory", directory,
+        "--env-file", File.join(directory, ".env"), "-f", File.join(directory, "compose.yml"),
+        *arguments, chdir: directory, exception: true)
+    end
+end
+
+if $PROGRAM_NAME == __FILE__
+  if ARGV.any?
+    puts "Usage: ruby bin/self-host-setup\nInteractive setup for a new Docker Compose installation. No Rails gems required."
+    exit(ARGV == ["--help"] ? 0 : 1)
+  end
+
+  begin
+    SelfHostSetup.new.run
+  rescue Interrupt, EOFError
+    warn "\nSetup stopped. Any configuration already written has been kept."
+    exit 1
+  rescue StandardError => error
+    warn "Setup failed: #{error.message}"
+    warn "Existing files were kept. Review any newly created directory before retrying."
+    exit 1
+  end
+end

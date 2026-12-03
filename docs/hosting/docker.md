@@ -2,6 +2,10 @@
 
 This guide will help you setup, update, and maintain your self-hosted Sure application with Docker Compose. Docker Compose is the most popular and recommended way to self-host the Sure app.
 
+For a new local installation from a source checkout, you can use the
+[interactive setup assistant](local-setup.md): `ruby bin/self-host-setup`.
+It prompts for the installation directory, port, image tag, and daily backups.
+
 ## Setup Guide
 
 Follow the guide below to get your app running.
