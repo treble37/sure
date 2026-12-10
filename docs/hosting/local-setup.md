@@ -24,8 +24,10 @@ if needed. The assistant does not install Docker or change system permissions.
   refused; the assistant is not an upgrade or restore tool.
 - Local port (default: `3000`; unprivileged ports `1024` through `65535`). If the
   port is busy, rerun and choose another.
-- Sure image tag (default: `stable`). This runs the published image, not changes
-  in your local source checkout. You can choose a specific release tag instead.
+- Sure image tag (default: `latest`). This runs the published image, not changes
+  in your local source checkout. `latest` is a moving channel; choose a published
+  release tag to pin a version. The documented `stable` channel may not exist in
+  the registry yet.
 - Daily backups (default: enabled): 02:00 UTC, keeping seven days of scheduled
   backups. Manual backups are retained until you remove them.
 - Whether to create the reviewed configuration, then whether to pull images and
@@ -39,12 +41,21 @@ regenerate its keys once you have data. API providers can be configured in Sure
 after onboarding. Additional environment settings only reach containers if the
 Compose file passes them through; see the [Docker guide](docker.md).
 
-When you choose startup, the assistant validates Compose, pulls images, starts
+When you choose startup, the assistant checks the chosen image manifest,
+validates Compose, pulls images, starts
 services, and displays their status. The web container prepares the database
 automatically. Open `http://localhost:<your-port>` once the web service is healthy
 and create your account. On failure, configuration is kept for troubleshooting;
 startup can leave some services running. Inspect `docker compose ps` and logs
 from the installation directory before retrying.
+
+If an earlier setup fails with `ghcr.io/we-promise/sure:stable` and `manifest unknown`,
+keep the generated installation directory. Edit its `.env` and change only
+`SURE_IMAGE_TAG=stable` to `SURE_IMAGE_TAG=latest` (or a verified published release
+tag). Then run `docker compose pull` and `docker compose up -d` from that directory.
+The other images marked `Interrupted` were cancelled when the Sure pull failed;
+they do not need a separate fix. Do not rerun setup into a new directory or
+regenerate the existing encryption keys to recover from a failed pull.
 
 ## Where your data lives
 

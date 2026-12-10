@@ -60,7 +60,7 @@ class SelfHostSetup
     @output.puts "Requires Ruby, Docker Engine and Docker Compose v2. Docker is not installed by this script."
     directory = File.expand_path(ask("Installation directory", File.expand_path("~/docker-apps/sure")))
     port = Integer(ask("Local port", "3000"), 10)
-    tag = ask("Image tag (stable, latest, or a release tag)", "stable")
+    tag = ask("Image tag (latest or a published release tag)", "latest")
     backups = yes?("Enable daily backups at 02:00 UTC, keeping 7 days?", default: true)
     check_port(port)
     @output.puts "\nDirectory: #{directory}\nURL: http://localhost:#{port}\nImage tag: #{tag}"
@@ -80,6 +80,13 @@ class SelfHostSetup
     unless system("docker", "compose", "version", out: File::NULL, err: File::NULL) &&
         system("docker", "info", out: File::NULL, err: File::NULL)
       raise "Docker with Compose v2 must be running and accessible. See https://docs.docker.com/engine/install/ubuntu/"
+    end
+
+    image = "ghcr.io/we-promise/sure:#{tag}"
+    @output.puts "Checking image availability: #{image}"
+    unless system("docker", "manifest", "inspect", image, out: File::NULL)
+      raise "Cannot inspect #{image}. Check the tag, registry access, and network. " \
+        "Keep your .env secrets; change only SURE_IMAGE_TAG there, then run docker compose pull and docker compose up -d from #{directory}."
     end
 
     compose(directory, "config", "--quiet")
@@ -127,7 +134,7 @@ class SelfHostSetup
       # Exported shell variables otherwise override .env, including encryption keys.
       environment = File.readlines(File.join(directory, ".env")).filter_map do |line|
         match = line.match(/\A([A-Z][A-Z0-9_]*)\s*=/)
-        [match[1], nil] if match
+        [ match[1], nil ] if match
       end.to_h
       environment["COMPOSE_FILE"] = nil
       environment["COMPOSE_PROFILES"] = nil
@@ -140,7 +147,7 @@ end
 if $PROGRAM_NAME == __FILE__
   if ARGV.any?
     puts "Usage: ruby bin/self-host-setup\nInteractive setup for a new Docker Compose installation. No Rails gems required."
-    exit(ARGV == ["--help"] ? 0 : 1)
+    exit(ARGV == [ "--help" ] ? 0 : 1)
   end
 
   begin

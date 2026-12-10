@@ -49,7 +49,7 @@ class SelfHostSetupTest < Minitest::Test
 
   def test_rejects_invalid_ports_and_image_tags_before_writing
     Dir.mktmpdir do |root|
-      [[0, "stable"], [65536, "stable"], [3000, "bad\nTAG=value"]].each do |port, tag|
+      [ [ 0, "stable" ], [ 65536, "stable" ], [ 3000, "bad\nTAG=value" ] ].each do |port, tag|
         target = File.join(root, "install")
         assert_raises(ArgumentError) do
           SelfHostSetup.new.prepare(target, port: port, tag: tag, backups: false)
@@ -78,12 +78,13 @@ class SelfHostSetupTest < Minitest::Test
     Dir.mktmpdir do |root|
       target = File.join(root, "chosen directory")
       output = StringIO.new
-      input = StringIO.new("#{target}\n43219\nstable\nn\ny\nn\n")
+      input = StringIO.new("#{target}\n43219\n\nn\ny\nn\n")
       setup = SelfHostSetup.new(input: input, output: output)
       setup.define_singleton_method(:system) { |*| flunk "Docker must not run without consent" }
       setup.run
 
       assert File.file?(File.join(target, ".env"))
+      assert_equal "SURE_IMAGE_TAG=latest\n", File.readlines(File.join(target, ".env")).find { |line| line.start_with?("SURE_IMAGE_TAG=") }
       assert_includes output.string, "http://localhost:43219"
       refute_match(/SECRET_KEY_BASE=[0-9a-f]/, output.string)
     end
@@ -107,6 +108,23 @@ class SelfHostSetupTest < Minitest::Test
       error = assert_raises(RuntimeError) { setup.run }
       assert_includes error.message, "Docker with Compose v2"
       assert File.file?(File.join(target, ".env"))
+    end
+  end
+
+  def test_missing_image_manifest_keeps_secrets_and_does_not_pull_or_start
+    Dir.mktmpdir do |root|
+      target = File.join(root, "missing tag")
+      input = StringIO.new("#{target}\n43219\nmissing-tag\ny\ny\ny\n")
+      setup = SelfHostSetup.new(input: input, output: StringIO.new)
+      setup.define_singleton_method(:system) do |*args, **_options|
+        args[0, 3] != [ "docker", "manifest", "inspect" ]
+      end
+      setup.define_singleton_method(:compose) { |*| raise "Must not pull or start an unavailable image" }
+
+      error = assert_raises(RuntimeError) { setup.run }
+      assert_includes error.message, "ghcr.io/we-promise/sure:missing-tag"
+      assert_includes error.message, "SURE_IMAGE_TAG"
+      assert_includes File.read(File.join(target, ".env")), "SURE_IMAGE_TAG=missing-tag\n"
     end
   end
 
